@@ -151,12 +151,20 @@ def parse(text: str) -> dict[str, list[Subsection]]:
 
 @dataclass
 class Arm:
-    """One side of a possible comparison: a background, and what was read on it."""
+    """One side of a possible comparison: a background, and what was read on it.
+
+    ``node`` is the cascade node the arm bears on, as the catalogue's
+    ``mechanism step`` field names it. Arms of one phenotype need not share it:
+    a readout taken on a panel of backgrounds can land on a later node than the
+    same assay taken on a single background, and the catalogue says so per
+    column rather than per phenotype.
+    """
 
     background: str
     pmids: list[str]
     assay: str = ""
     age: str = ""
+    node: str = ""
 
 
 @dataclass
@@ -194,6 +202,7 @@ def candidates(sections: dict[str, list[Subsection]]) -> list[Candidate]:
         references = sub.row("reference")
         assays = sub.row("readout")
         ages = sub.row("age")
+        steps = sub.row("mechanism step")
         arms = []
         for index, background in enumerate(sub.columns):
             cell = references[index] if index < len(references) else ""
@@ -206,6 +215,7 @@ def candidates(sections: dict[str, list[Subsection]]) -> list[Candidate]:
                     pmids=found,
                     assay=_clean(assays[index]) if index < len(assays) else "",
                     age=_clean(ages[index]) if index < len(ages) else "",
+                    node=_clean(steps[index]) if index < len(steps) else "",
                 )
             )
         if len(arms) < 2:
@@ -266,6 +276,81 @@ def matrix(text: str) -> list[dict]:
     return tables[0]
 
 
+NODE_COLUMN = "mechanistic phenotype"
+DIFFERS_COLUMN = "differs"
+UNPLACED_COLUMN = "unplaced"
+NOT_COMPARED = "not compared"
+PRESENT = {"X", "(X)"}
+
+
+def node_status(rows: list[dict], found: list[Candidate]) -> list[dict]:
+    """Per cascade node: was it compared, and could it be?
+
+    The two halves of the report answer different questions and each is wrong
+    about the other. The matrix knows whether anybody set the backgrounds
+    against each other, because that is what its ``differs`` column records.
+    But it marks a node ``not compared`` whether two backgrounds each carry a
+    readout or nobody measured it at all, and those are opposite situations: the
+    first is an experiment waiting to be run, the second needs new measurement
+    before there is anything to run. The catalogue draws that distinction and
+    holds the papers, but does not reach every node.
+
+    So the status of a node is read from the matrix, and the papers for its arms
+    from the catalogue:
+
+    ``done``
+        The ``differs`` column says anything but ``not compared``: somebody
+        compared the backgrounds, whether they found a difference or not.
+    ``ready``
+        Not compared, and two or more *placed* backgrounds carry the phenotype.
+        The comparison can be assembled from published data.
+    ``blocked``
+        Not compared, and fewer than two placed backgrounds carry it.
+
+    The ``unplaced`` column never counts toward ``ready``. A finding that states
+    no background cannot be one side of a comparison between backgrounds, which
+    is the whole reason the matrix keeps that column apart.
+    """
+    papers: dict[str, list[str]] = {}
+    phenotypes: dict[str, set[str]] = {}
+    for candidate in found:
+        for arm in candidate.arms:
+            if not arm.node:
+                continue
+            papers.setdefault(arm.node, []).extend(arm.pmids)
+            phenotypes.setdefault(arm.node, set()).add(candidate.phenotype)
+
+    out = []
+    for row in rows:
+        node = row.get(NODE_COLUMN, "")
+        differs = (row.get(DIFFERS_COLUMN) or "").strip()
+        placed = [
+            column
+            for column, cell in row.items()
+            if column not in (NODE_COLUMN, DIFFERS_COLUMN, UNPLACED_COLUMN)
+            and cell.strip() in PRESENT
+        ]
+        if differs and differs != NOT_COMPARED:
+            status = "done"
+        elif len(placed) >= 2:
+            status = "ready"
+        else:
+            status = "blocked"
+        seen = sorted(set(papers.get(node, [])))
+        out.append(
+            {
+                "node": node,
+                "status": status,
+                "differs": differs,
+                "backgrounds_with_readout": len(placed),
+                "placed": ", ".join(placed),
+                "pmids": ", ".join(seen),
+                "phenotypes": "; ".join(sorted(phenotypes.get(node, ()))),
+            }
+        )
+    return out
+
+
 def load(slug: str, provider: str = "openscientist") -> str:
     path = report_path(slug, provider)
     if not path.exists():
@@ -277,10 +362,12 @@ def summary(slug: str, provider: str = "openscientist") -> dict:
     """Everything this module reads out of one report, ready to serialise."""
     text = load(slug, provider)
     found = candidates(parse(text))
+    rows = matrix(text)
     return {
         "slug": slug,
         "provider": provider,
-        "matrix": matrix(text),
+        "matrix": rows,
+        "nodes": node_status(rows, found),
         "candidates": [
             {**asdict(c), "same_assay": c.same_assay, "arm_count": len(c.arms)} for c in found
         ],

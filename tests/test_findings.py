@@ -161,6 +161,58 @@ def test_the_summary_counts_agree_with_the_candidates(sections):
         assert count == sum(1 for c in got["candidates"] if c["status"] == status)
 
 
+def test_every_arm_names_the_node_it_bears_on_or_says_it_has_none(sections):
+    """The catalogue ties each readout to a cascade node, which is the only join
+    between the per-phenotype tables and the pathograph."""
+    for c in findings.candidates(sections):
+        for arm in c.arms:
+            assert arm.node, f"{c.id} has an arm on {arm.background!r} naming no mechanism step"
+
+
+def test_arms_of_one_phenotype_may_land_on_different_nodes(sections):
+    """A readout on a panel of backgrounds can bear on a later node than the same
+    assay on one background, so a node's arms cannot be counted per phenotype."""
+    spread = [c for c in findings.candidates(sections) if len({a.node for a in c.arms}) > 1]
+    assert spread, "expected at least one phenotype whose arms name different nodes"
+
+
+def test_an_unplaced_finding_never_makes_a_node_ready():
+    """A finding that states no background cannot be one side of a comparison
+    between backgrounds, which is why the matrix keeps that column apart."""
+    rows = [{"mechanistic phenotype": "N", "A": "X", "B": "?", "unplaced": "X", "differs": "not compared"}]
+    assert findings.node_status(rows, [])[0]["status"] == "blocked"
+
+
+def test_two_placed_backgrounds_with_no_comparison_are_ready():
+    rows = [{"mechanistic phenotype": "N", "A": "X", "B": "X", "unplaced": "?", "differs": "not compared"}]
+    got = findings.node_status(rows, [])[0]
+    assert got["status"] == "ready"
+    assert got["backgrounds_with_readout"] == 2
+
+
+def test_any_verdict_but_not_compared_counts_as_done():
+    for differs in ("magnitude", "onset", "no (compared)", "magnitude / onset"):
+        rows = [{"mechanistic phenotype": "N", "A": "X", "B": "?", "unplaced": "?", "differs": differs}]
+        assert findings.node_status(rows, [])[0]["status"] == "done", differs
+
+
+def test_a_node_carries_the_papers_its_arms_came_from(sections, text):
+    """The point of `ready`: somebody can go and read both sides today."""
+    got = findings.node_status(findings.matrix(text), findings.candidates(sections))
+    with_papers = [n for n in got if n["pmids"]]
+    assert with_papers, "no node picked up any paper from the catalogue"
+    for node in with_papers:
+        assert all(p.isdigit() for p in node["pmids"].replace(" ", "").split(","))
+
+
+def test_every_node_of_the_matrix_gets_exactly_one_status(sections, text):
+    rows = findings.matrix(text)
+    got = findings.node_status(rows, findings.candidates(sections))
+    assert len(got) == len(rows)
+    assert {n["status"] for n in got} <= {"ready", "done", "blocked"}
+    assert [n["node"] for n in got] == [r["mechanistic phenotype"] for r in rows]
+
+
 def test_a_missing_report_is_refused_by_name():
     with pytest.raises(SystemExit, match="no report at"):
         findings.load("no_such_spec")
