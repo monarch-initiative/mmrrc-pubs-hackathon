@@ -313,12 +313,14 @@ def node_status(rows: list[dict], found: list[Candidate]) -> list[dict]:
     """
     papers: dict[str, list[str]] = {}
     phenotypes: dict[str, set[str]] = {}
+    catalogued: dict[str, set[str]] = {}
     for candidate in found:
         for arm in candidate.arms:
             if not arm.node:
                 continue
             papers.setdefault(arm.node, []).extend(arm.pmids)
             phenotypes.setdefault(arm.node, set()).add(candidate.phenotype)
+            catalogued.setdefault(arm.node, set()).add(candidate.id)
 
     out = []
     for row in rows:
@@ -346,6 +348,11 @@ def node_status(rows: list[dict], found: list[Candidate]) -> list[dict]:
                 "placed": ", ".join(placed),
                 "pmids": ", ".join(seen),
                 "phenotypes": "; ".join(sorted(phenotypes.get(node, ()))),
+                # Which catalogue entries cover this node. A node can be in the
+                # matrix and in no catalogue entry at all: the matrix carries
+                # every node of the cascade, while the catalogue carries only
+                # the phenotypes somebody published a readout for.
+                "catalogue_ids": ", ".join(sorted(catalogued.get(node, ()))),
             }
         )
     return out

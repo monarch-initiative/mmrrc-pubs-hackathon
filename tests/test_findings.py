@@ -213,6 +213,30 @@ def test_every_node_of_the_matrix_gets_exactly_one_status(sections, text):
     assert [n["node"] for n in got] == [r["mechanistic phenotype"] for r in rows]
 
 
+def test_a_node_names_the_catalogue_entries_that_cover_it(sections, text):
+    """The join a reader follows from a node to the papers behind it. Not every
+    node has one: the matrix carries the whole cascade, the catalogue only the
+    phenotypes somebody published a readout for."""
+    got = findings.node_status(findings.matrix(text), findings.candidates(sections))
+    known = {c.id for c in findings.candidates(sections)}
+    covered = [n for n in got if n["catalogue_ids"]]
+    assert covered, "no node was tied back to a catalogue entry"
+    for node in covered:
+        for entry in node["catalogue_ids"].split(", "):
+            assert entry in known, f"{node['node']!r} names unknown catalogue entry {entry!r}"
+    assert any(not n["catalogue_ids"] for n in got), (
+        "expected at least one node the catalogue never covers, which is why the "
+        "link to it has to be optional"
+    )
+
+
+def test_a_node_with_papers_always_names_where_they_came_from(sections, text):
+    got = findings.node_status(findings.matrix(text), findings.candidates(sections))
+    for node in got:
+        if node["pmids"]:
+            assert node["catalogue_ids"], f"{node['node']!r} has papers from nowhere"
+
+
 def test_a_missing_report_is_refused_by_name():
     with pytest.raises(SystemExit, match="no report at"):
         findings.load("no_such_spec")
