@@ -237,6 +237,136 @@ def test_a_node_with_papers_always_names_where_they_came_from(sections, text):
             assert node["catalogue_ids"], f"{node['node']!r} has papers from nowhere"
 
 
+def test_a_grade_a_verdict_denies_is_not_a_grade_it_claims():
+    """A verdict names a grade as often to rule it out as to claim it. Reading
+    "the licence does not extend to cross-study contrasts" as a cross-study
+    comparison turns a report's negative into a finding, which is the one thing
+    the prompt's grading exists to prevent."""
+    denied = findings.Subsection(
+        id="4.3",
+        title="Transgene expression",
+        verdict="one background panel only, and within it compared and the same.",
+        verdict_context=(
+            "verdict: one background panel only, and within it compared and the same. "
+            "it has not been measured on the b6;sjl strain, so the licence does not "
+            "extend to cross-study contrasts between the two mmrrc strains."
+        ),
+    )
+    assert denied.comparison == findings.NOT_STATED
+
+    claimed = findings.Subsection(
+        id="4.1",
+        title="Soluble Abeta",
+        verdict_context=(
+            "verdict: consistent across backgrounds. the comparison is cross-study, so "
+            "it is a lead and not proof: no single study measured both backgrounds."
+        ),
+    )
+    assert claimed.comparison == findings.CROSS_STUDY
+
+
+def test_a_catalogue_entry_is_split_per_node(sections, text):
+    """An entry whose arms land on two nodes answers for both, and a status only
+    one of them earned would otherwise be read off the other."""
+    rows = findings.matrix(text)
+    found = findings.candidates(sections)
+    split = findings.by_node(found, rows)
+
+    spread = [c for c in found if len({a.node for a in c.arms}) > 1]
+    assert spread, "expected an entry whose arms name different nodes"
+    for entry in spread:
+        parts = [c for c in split if c.id.startswith(entry.id)]
+        assert len(parts) == len({a.node for a in entry.arms})
+        assert {c.id for c in parts} != {entry.id}, "a split entry keeps its bare id"
+
+
+def test_every_split_part_answers_for_exactly_one_node(sections, text):
+    for c in findings.by_node(findings.candidates(sections), findings.matrix(text)):
+        assert len({a.node for a in c.arms}) <= 1, f"{c.id} still spans nodes"
+        if c.arms:
+            assert c.node == c.arms[0].node
+
+
+def test_splitting_keeps_every_arm_exactly_once(sections, text):
+    found = findings.candidates(sections)
+    split = findings.by_node(found, findings.matrix(text))
+    assert sum(len(c.arms) for c in split) == sum(len(c.arms) for c in found)
+    assert len({c.id for c in split}) == len(split), "two parts share an id"
+
+
+def test_an_entry_on_one_node_keeps_its_id(sections, text):
+    """References to an entry have to survive the split, or every link that
+    names one breaks the moment another entry gains a second node."""
+    found = findings.candidates(sections)
+    split = findings.by_node(found, findings.matrix(text))
+    single = {c.id for c in found if len({a.node for a in c.arms}) <= 1}
+    assert single & {c.id for c in split} == single
+
+
+def test_a_split_part_is_graded_by_the_matrix_not_by_its_arm_count():
+    """A panel study that compares 23 backgrounds inside one paper is one arm
+    here and a comparison there. Counting arms calls that node blocked while the
+    report calls it settled, so the matrix decides `done`."""
+    arm = findings.Arm(background="BXD F1 panel", pmids=["30595332"], node="N")
+    entry = findings.Candidate(
+        id="4.3", phenotype="Transgene expression", status="blocked",
+        comparison=findings.NOT_STATED, arms=[arm],
+    )
+    rows = [{"mechanistic phenotype": "N", "A": "X", "B": "X", "unplaced": "?",
+             "differs": "no (compared)"}]
+    assert findings.by_node([entry], rows)[0].status == "done"
+
+
+def test_a_part_the_matrix_never_compared_cannot_keep_a_head_to_head_grade():
+    """The verdict grades the entry, not the part. A part on a node nobody
+    compared did not earn head-to-head, and saying it did would report a
+    background effect that no study measured."""
+    arms = [
+        findings.Arm(background="mixed", pmids=["17021169"], node="N"),
+        findings.Arm(background="congenic", pmids=["34654824"], node="N"),
+    ]
+    entry = findings.Candidate(
+        id="4.2", phenotype="Plaque deposition", status="done",
+        comparison=findings.HEAD_TO_HEAD, arms=arms,
+    )
+    rows = [{"mechanistic phenotype": "N", "A": "X", "B": "X", "unplaced": "?",
+             "differs": "not compared"}]
+    got = findings.by_node([entry], rows)[0]
+    assert got.status == "ready"
+    assert got.comparison == findings.CROSS_STUDY
+
+    lone = findings.by_node([findings.Candidate(
+        id="4.2", phenotype="Plaque deposition", status="done",
+        comparison=findings.HEAD_TO_HEAD, arms=arms[:1],
+    )], rows)[0]
+    assert lone.status == "blocked"
+    assert lone.comparison == findings.NOT_STATED
+
+
+def test_a_node_and_the_entry_it_links_to_never_disagree(sections, text):
+    """The point of the split. A reader who follows a node to its catalogue row
+    must not find the row calling settled what the node called open."""
+    rows = findings.matrix(text)
+    split = findings.by_node(findings.candidates(sections), rows)
+    status_of = {c.id: c.status for c in split}
+    for node in findings.node_status(rows, split):
+        for entry in filter(None, node["catalogue_ids"].split(", ")):
+            assert status_of[entry] == node["status"], (
+                f"node {node['node']!r} is {node['status']} but entry {entry} is "
+                f"{status_of[entry]}"
+            )
+
+
+def test_a_node_covered_at_all_is_covered_by_one_entry(sections, text):
+    """Once entries are split per node, a node's papers come from a single row,
+    so a link from the graph has one place to go."""
+    rows = findings.matrix(text)
+    split = findings.by_node(findings.candidates(sections), rows)
+    for node in findings.node_status(rows, split):
+        entries = [e for e in node["catalogue_ids"].split(", ") if e]
+        assert len(entries) <= 1, f"{node['node']!r} is covered by {entries}"
+
+
 def test_a_missing_report_is_refused_by_name():
     with pytest.raises(SystemExit, match="no report at"):
         findings.load("no_such_spec")

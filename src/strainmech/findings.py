@@ -37,7 +37,7 @@ one that did not, and the caller can see which it has.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from .registry import ROOT
@@ -58,6 +58,23 @@ TAGS = re.compile(r"<[^>]+>")
 HEAD_TO_HEAD = "head-to-head"
 CROSS_STUDY = "cross-study"
 NOT_STATED = "not stated"
+
+# A verdict names a grade as often to deny it as to claim it: "the licence does
+# not extend to cross-study contrasts" is a report saying there is no such
+# comparison, and reading the phrase alone turns that into one. So a grade
+# counts only where nothing negates it in the same clause.
+NEGATION = re.compile(r"\b(not|no|never|cannot|can't|without|neither|nor|rather than)\b")
+CLAUSE = re.compile(r"[.;:]")
+
+
+def _graded(text: str) -> str:
+    """The comparison grade a verdict claims, ignoring the ones it denies."""
+    for grade in (HEAD_TO_HEAD, CROSS_STUDY):
+        for hit in re.finditer(re.escape(grade), text):
+            before = text[max(0, hit.start() - 120) : hit.start()]
+            if not NEGATION.search(CLAUSE.split(before)[-1]):
+                return grade
+    return NOT_STATED
 
 
 def report_path(slug: str, provider: str = "openscientist") -> Path:
@@ -98,15 +115,10 @@ class Subsection:
         """How the backgrounds were set against each other, per the verdict.
 
         The prompt grades these: head-to-head is evidence of a background
-        effect, cross-study is only a lead. A verdict that says neither has not
-        claimed a comparison at all.
+        effect, cross-study is only a lead. A verdict that says neither, or that
+        names one only to rule it out, has not claimed a comparison at all.
         """
-        lowered = (self.verdict_context or self.verdict).lower()
-        if HEAD_TO_HEAD in lowered:
-            return HEAD_TO_HEAD
-        if CROSS_STUDY in lowered:
-            return CROSS_STUDY
-        return NOT_STATED
+        return _graded((self.verdict_context or self.verdict).lower())
 
 
 def parse(text: str) -> dict[str, list[Subsection]]:
@@ -177,6 +189,9 @@ class Candidate:
     comparison: str
     arms: list[Arm]
     verdict: str = ""
+    # The cascade node this candidate bears on, once ``by_node`` has split it.
+    # Empty from ``candidates`` alone, where a phenotype may still span nodes.
+    node: str = ""
 
     @property
     def same_assay(self) -> bool | None:
@@ -235,8 +250,7 @@ def candidates(sections: dict[str, list[Subsection]]) -> list[Candidate]:
             )
         )
 
-    order = {"ready": 0, "done": 1, "blocked": 2}
-    return sorted(out, key=lambda c: (order[c.status], -len(c.arms), c.id))
+    return sorted(out, key=lambda c: (STATUS_ORDER[c.status], -len(c.arms), c.id))
 
 
 def matrix(text: str) -> list[dict]:
@@ -281,6 +295,86 @@ DIFFERS_COLUMN = "differs"
 UNPLACED_COLUMN = "unplaced"
 NOT_COMPARED = "not compared"
 PRESENT = {"X", "(X)"}
+
+
+STATUS_ORDER = {"ready": 0, "done": 1, "blocked": 2}
+SUFFIXES = "abcdefghijklmnopqrstuvwxyz"
+
+
+def by_node(found: list[Candidate], rows: list[dict]) -> list[Candidate]:
+    """One candidate per catalogue entry **per cascade node**, graded by the matrix.
+
+    A catalogue entry is a heading in the report, not a node: the run files
+    every readout it considers one phenotype under one heading, and those
+    readouts can land on different nodes. 5XFAD's fibrillar-plaque entry is the
+    case in point — two arms on plaque deposition, a third on cortical
+    accumulation one node later — so the entry as a whole carries a status that
+    only one of its nodes earned. Split per node and each part answers for the
+    node it is actually about.
+
+    Status then comes from the matrix rather than the arm count, because the
+    arm count cannot see a comparison made *inside* one paper. A panel study
+    that measures one phenotype across 23 backgrounds is one arm here and a
+    head-to-head comparison there, and grading it from the arms alone calls it
+    ``blocked`` when the report says the node is settled. The matrix's
+    ``differs`` column is the report's own record of whether anybody compared
+    the backgrounds at a node, so it decides ``done``, and the arms decide
+    whether what is left is ``ready`` or ``blocked``.
+
+    The verdict's grade is per entry, so a part the matrix says was never
+    compared cannot keep a ``head-to-head`` grade it did not earn: it degrades
+    to ``cross-study`` where the part still has two arms from separate papers,
+    and to ``not stated`` where it has fewer.
+
+    Parts of a split entry take a letter suffix (``4.2a``, ``4.2b``) in cascade
+    order. An entry that lands on one node, or on none, keeps its id, so a
+    reference to it survives this call.
+    """
+    order = {row.get(NODE_COLUMN, ""): index for index, row in enumerate(rows)}
+    differs_at = {
+        row.get(NODE_COLUMN, ""): (row.get(DIFFERS_COLUMN) or "").strip() for row in rows
+    }
+
+    out: list[Candidate] = []
+    for candidate in found:
+        groups: dict[str, list[Arm]] = {}
+        for arm in candidate.arms:
+            groups.setdefault(arm.node, []).append(arm)
+        if not groups:
+            out.append(candidate)
+            continue
+
+        nodes = sorted(groups, key=lambda node: (order.get(node, len(rows)), node))
+        for index, node in enumerate(nodes):
+            arms = groups[node]
+            differs = differs_at.get(node, "")
+            if differs and differs != NOT_COMPARED:
+                status, comparison = "done", candidate.comparison
+            elif len(arms) >= 2:
+                status = "ready"
+                comparison = (
+                    CROSS_STUDY if candidate.comparison == HEAD_TO_HEAD else candidate.comparison
+                )
+            else:
+                status = "blocked"
+                comparison = (
+                    NOT_STATED if candidate.comparison == HEAD_TO_HEAD else candidate.comparison
+                )
+            out.append(
+                replace(
+                    candidate,
+                    id=candidate.id + (SUFFIXES[index] if len(nodes) > 1 else ""),
+                    status=status,
+                    comparison=comparison,
+                    arms=arms,
+                    node=node,
+                )
+            )
+
+    return sorted(
+        out,
+        key=lambda c: (STATUS_ORDER[c.status], -len(c.arms), order.get(c.node, len(rows)), c.id),
+    )
 
 
 def node_status(rows: list[dict], found: list[Candidate]) -> list[dict]:
@@ -368,8 +462,10 @@ def load(slug: str, provider: str = "openscientist") -> str:
 def summary(slug: str, provider: str = "openscientist") -> dict:
     """Everything this module reads out of one report, ready to serialise."""
     text = load(slug, provider)
-    found = candidates(parse(text))
     rows = matrix(text)
+    # Per node, not per catalogue heading: a heading that spans two nodes would
+    # otherwise hand both of them a status only one of them earned.
+    found = by_node(candidates(parse(text)), rows)
     return {
         "slug": slug,
         "provider": provider,
