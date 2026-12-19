@@ -7,6 +7,7 @@ Stages run in order; each reads what the previous one wrote under ``data/``.
     stats      corpus statistics
     pack       evidence pack for curation (ranked abstracts)
     prompt     deep-research prompt for one strain or one genotype (templates/strain_research/)
+    findings   read a finished report back out: its matrix, and the comparisons it leaves open
     validate   check curated mechanism cards
     render     HTML reports
     export     cards as dismech `animal_models` blocks
@@ -105,6 +106,15 @@ def cmd_prompt(args) -> None:
         print(research.prompt(args.slug))
 
 
+def cmd_findings(args) -> None:
+    from . import findings
+
+    got = findings.summary(args.slug, args.provider)
+    if args.candidates_only:
+        got = {"slug": got["slug"], "counts": got["counts"], "candidates": got["candidates"]}
+    print(json.dumps(got, indent=2, ensure_ascii=False))
+
+
 def cmd_validate(args) -> None:
     from . import validate
 
@@ -187,6 +197,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("slug", nargs="?", help="strain spec in templates/strain_research/ (default: list them)")
     p.add_argument("--vars", action="store_true", help="print the variables as JSON instead of the prompt")
     p.set_defaults(func=cmd_prompt)
+    p = sub.add_parser(
+        "findings",
+        help="read a finished genotype report back out: the cascade matrix, and the comparisons its literature already supports",
+    )
+    p.add_argument("slug", help="a spec in templates/strain_research/ with a finished report")
+    p.add_argument("--provider", default="openscientist", help="which provider's report to read")
+    p.add_argument(
+        "--candidates-only",
+        action="store_true",
+        help="leave the matrix out and print only the ranked comparisons",
+    )
+    p.set_defaults(func=cmd_findings)
+
     p = stage("validate", cmd_validate, "validate curated mechanism cards")
     p.add_argument("--offline", action="store_true", help="use cached references and terms only")
     stage("render", cmd_render, "render HTML reports")
